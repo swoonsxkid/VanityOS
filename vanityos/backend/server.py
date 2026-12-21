@@ -55,7 +55,35 @@ KIND = Query("vanity", pattern="^(vanity|username|roblox)$")
 
 def C(kind):
     return coll_for(db, kind)
-state = {"bot": None, "bot_task": None, "bot_error": None}
+state = {
+    "bot": None,
+    "bot_task": None,
+    "bot_error": None,
+    "bot_status": "stopped",
+    "bot_retry_after": None,
+}
+BOT_CONTROL_LOCK = asyncio.Lock()
+
+
+def get_bot_status() -> str:
+    bot = state.get("bot")
+    task = state.get("bot_task")
+    if bot and bot.is_ready():
+        return "online"
+    if state.get("bot_status") == "stopping":
+        return "stopping"
+    if task is not None and not task.done():
+        return "starting"
+    if state.get("bot_error"):
+        return "error"
+    return "stopped"
+
+
+def bot_retry_seconds() -> int:
+    retry_after = state.get("bot_retry_after")
+    if not retry_after:
+        return 0
+    return max(0, int((retry_after - datetime.now(timezone.utc)).total_seconds() + 0.999))
 
 
 def require_auth(authorization: Optional[str] = Header(None)):
@@ -501,9 +529,11 @@ async def stats():
         "last_cycle": scanner.last_cycle,
         "scanner_running": scanner.running,
         "token_set": bool(BOT_TOKEN),
+        "bot_status": get_bot_status(),
         "bot_online": bool(bot and bot.is_ready()),
         "bot_user": str(bot.user) if bot and bot.user else None,
         "bot_error": state["bot_error"],
+        "bot_retry_seconds": bot_retry_seconds(),
     }
 
 
@@ -524,15 +554,109 @@ if STATIC_DIR.exists():
         return FileResponse(STATIC_DIR / "index.html")
 
 
-async def run_bot():
-    from bot import VanityBot
-    bot = VanityBot(db, SC, sniper)
-    state["bot"] = bot
+async def run_bot(bot):
     try:
         await bot.start(BOT_TOKEN)
+    except asyncio.CancelledError:
+        raise
     except Exception as e:
         state["bot_error"] = str(e)
+        if getattr(e, "status", None) == 429 or "429 Too Many Requests" in str(e):
+            retry_seconds = 60
+            response = getattr(e, "response", None)
+            headers = getattr(response, "headers", {}) or {}
+            try:
+                retry_seconds = float(headers.get("Retry-After", retry_seconds))
+            except (TypeError, ValueError):
+                pass
+            retry_seconds = min(max(retry_seconds, 1), 3600)
+            state["bot_retry_after"] = datetime.now(timezone.utc) + timedelta(seconds=retry_seconds)
         logger.exception("Bot failed: %s", e)
+    finally:
+        with suppress(Exception):
+            await bot.close()
+        if state.get("bot") is bot:
+            state["bot"] = None
+        state["bot_status"] = "error" if state.get("bot_error") else "stopped"
+
+
+async def start_bot_locked():
+    if not BOT_TOKEN:
+        raise HTTPException(503, "Discord bot token is not configured")
+    retry_seconds = bot_retry_seconds()
+    if retry_seconds > 0:
+        raise HTTPException(429, f"Discord rate-limit cooldown is active. Try again in about {retry_seconds} seconds.")
+
+    task = state.get("bot_task")
+    if task is not None and not task.done():
+        return {"status": get_bot_status(), "message": "The Discord bot is already starting or online."}
+
+    state["bot_error"] = None
+    state["bot_retry_after"] = None
+    state["bot_status"] = "starting"
+    try:
+        from bot import VanityBot
+        bot = VanityBot(db, SC, sniper)
+        state["bot"] = bot
+        state["bot_task"] = asyncio.create_task(run_bot(bot))
+    except Exception as e:
+        state["bot"] = None
+        state["bot_error"] = str(e)
+        state["bot_status"] = "error"
+        logger.exception("Unable to create Discord bot: %s", e)
+        raise HTTPException(500, "Unable to initialize the Discord bot")
+    return {"status": "starting", "message": "Discord bot start requested."}
+
+
+async def stop_bot_locked():
+    task = state.get("bot_task")
+    if task is None or task.done():
+        return {"status": get_bot_status(), "message": "The Discord bot is not running."}
+
+    state["bot_status"] = "stopping"
+    bot = state.get("bot")
+    if bot:
+        with suppress(Exception):
+            await bot.close()
+    try:
+        await asyncio.wait_for(asyncio.shield(task), timeout=10)
+    except asyncio.TimeoutError:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    state["bot_status"] = "stopped"
+    return {"status": "stopped", "message": "Discord bot stopped."}
+
+
+@api.get("/bot/status", dependencies=[Depends(require_auth)])
+async def bot_status_route():
+    bot = state.get("bot")
+    return {
+        "status": get_bot_status(),
+        "online": bool(bot and bot.is_ready()),
+        "user": str(bot.user) if bot and bot.user else None,
+        "error": state.get("bot_error"),
+        "retry_seconds": bot_retry_seconds(),
+        "token_set": bool(BOT_TOKEN),
+    }
+
+
+@api.post("/bot/start", dependencies=[Depends(require_auth)])
+async def bot_start():
+    async with BOT_CONTROL_LOCK:
+        return await start_bot_locked()
+
+
+@api.post("/bot/stop", dependencies=[Depends(require_auth)])
+async def bot_stop():
+    async with BOT_CONTROL_LOCK:
+        return await stop_bot_locked()
+
+
+@api.post("/bot/restart", dependencies=[Depends(require_auth)])
+async def bot_restart():
+    async with BOT_CONTROL_LOCK:
+        await stop_bot_locked()
+        return await start_bot_locked()
 
 
 @app.on_event("startup")
@@ -545,12 +669,15 @@ async def startup():
     rscanner.start()
     await sniper.load()
     if BOT_TOKEN:
-        state["bot_task"] = asyncio.create_task(run_bot())
+        async with BOT_CONTROL_LOCK:
+            try:
+                await start_bot_locked()
+            except Exception:
+                logger.exception("Automatic Discord bot startup failed")
 
 
 @app.on_event("shutdown")
 async def shutdown():
-    if state["bot"]:
-        with suppress(Exception):
-            await state["bot"].close()
+    async with BOT_CONTROL_LOCK:
+        await stop_bot_locked()
     client.close()
