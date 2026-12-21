@@ -519,11 +519,15 @@ DEFAULT_SETTINGS = {
 
 
 async def get_settings(db) -> dict:
+    # Atomically create the settings document if it does not exist.
+    # This avoids duplicate-key races when multiple requests start together.
+    await db.settings.update_one(
+        {"_id": "main"},
+        {"$setOnInsert": dict(DEFAULT_SETTINGS)},
+        upsert=True,
+    )
     s = await db.settings.find_one({"_id": "main"})
-    if not s:
-        await db.settings.insert_one(dict(DEFAULT_SETTINGS))
-        s = dict(DEFAULT_SETTINGS)
-    s = {**DEFAULT_SETTINGS, **s}
+    s = {**DEFAULT_SETTINGS, **(s or {})}
     s.pop("_id", None)
     return s
 
